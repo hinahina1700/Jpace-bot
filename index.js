@@ -1,4 +1,7 @@
 const CHANNEL_ID = '1507371465744580739';
+const WATCH_CHANNEL_ID = '1576562972090826833';
+const WATCH_CACHE_URL = 'https://jpace-bot.internal/watch-last-image-1576562972090826833.png';
+const WATCH_DIFF_THRESHOLD = 5.0; // 平均ピクセル差分のしきい値（環境に合わせて調整）
 
 // Discord Interaction Types & Response Types
 const INTERACTION_PING = 1;
@@ -1323,6 +1326,138 @@ async function createHighlightImageBuffer(targetHex6) {
   return await encodeRawRgbaToPng(outBuf, width, height);
 }
 
+// ==========================================
+// KV不要の画像比較＆変化時送信ヘルパー（Workers Cache API 使用）
+// ==========================================
+async function loadCachedLastImageBytes() {
+  if (typeof caches === 'undefined' || !caches?.default) {
+    return null;
+  }
+  const cache = caches.default;
+  const req = new Request(WATCH_CACHE_URL, { method: 'GET' });
+  const cachedRes = await cache.match(req);
+  if (!cachedRes || !cachedRes.ok) {
+    return null;
+  }
+  const ab = await cachedRes.arrayBuffer();
+  return new Uint8Array(ab);
+}
+
+async function saveCachedLastImageBytes(ctx, pngArrayBuffer) {
+  if (typeof caches === 'undefined' || !caches?.default) {
+    return;
+  }
+  const cache = caches.default;
+  const req = new Request(WATCH_CACHE_URL, { method: 'GET' });
+  const res = new Response(pngArrayBuffer.slice(0), {
+    status: 200,
+    headers: {
+      'Content-Type': 'image/png',
+      'Cache-Control': 'public, max-age=2592000', // 30日
+    },
+  });
+  const putPromise = cache.put(req, res);
+  if (ctx?.waitUntil) {
+    ctx.waitUntil(putPromise);
+  } else {
+    await putPromise;
+  }
+}
+
+async function computeImageMeanDiff(prevPngBytes, currPngBytes) {
+  const [prevImg, currImg] = await Promise.all([
+    decodePngToRgba(prevPngBytes),
+    decodePngToRgba(currPngBytes),
+  ]);
+
+  if (prevImg.width !== currImg.width || prevImg.height !== currImg.height) {
+    return Infinity;
+  }
+
+  let totalDiff = 0;
+  let pixelCount = 0;
+  for (let i = 0; i < prevImg.rgba.length; i += 4) {
+    totalDiff +=
+      Math.abs(prevImg.rgba[i] - currImg.rgba[i]) +
+      Math.abs(prevImg.rgba[i + 1] - currImg.rgba[i + 1]) +
+      Math.abs(prevImg.rgba[i + 2] - currImg.rgba[i + 2]);
+    pixelCount += 3;
+  }
+
+  return pixelCount > 0 ? totalDiff / pixelCount : 0;
+}
+
+async function postMapToChannel(env, channelId, captionText = '定期戦況マップ', prebuilt = null) {
+  const { buffer, summaryLine } = prebuilt || (await createMergedImageBuffer());
+  const filename = 'jplace-map.png';
+  const payload = buildV2Payload(
+    {
+      file: { name: filename, buffer, description: 'jplace 戦況マップ' },
+      components: buildMapComponents(filename, `${captionText}（${summaryLine}）`),
+    },
+    { ephemeral: false }
+  );
+
+  const res = await fetch(
+    `https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bot ${env.DISCORD_TOKEN}`,
+        ...payload.headers,
+      },
+      body: payload.body,
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`チャンネル送信に失敗しました (HTTP ${res.status}): ${errText.slice(0, 300)}`);
+  }
+}
+
+async function checkAndPostChangedMapToWatchChannel(env, ctx) {
+  if (!WATCH_CHANNEL_ID) return;
+
+  const current = await createMergedImageBuffer();
+  const currBytes = new Uint8Array(current.buffer);
+  const prevBytes = await loadCachedLastImageBytes();
+
+  let changed = true;
+  let diffValue = null;
+
+  if (prevBytes && prevBytes.byteLength > 0) {
+    diffValue = await computeImageMeanDiff(prevBytes, currBytes);
+    changed = diffValue >= WATCH_DIFF_THRESHOLD;
+  }
+
+  if (!changed) {
+    console.log('[watch] 変化なしのため送信スキップ', {
+      channelId: WATCH_CHANNEL_ID,
+      meanDiff: diffValue,
+      threshold: WATCH_DIFF_THRESHOLD,
+    });
+    return;
+  }
+
+  const diffLabel =
+    typeof diffValue === 'number' && Number.isFinite(diffValue)
+      ? `差分 ${diffValue.toFixed(2)}`
+      : '初回取得';
+
+  await postMapToChannel(
+    env,
+    WATCH_CHANNEL_ID,
+    `変化を検知した戦況マップ（${diffLabel}）`,
+    current
+  );
+  await saveCachedLastImageBytes(ctx, current.buffer);
+
+  console.log('[watch] 変化あり・送信完了＆前回画像更新', {
+    channelId: WATCH_CHANNEL_ID,
+    meanDiff: diffValue,
+  });
+}
+
 function drawRectOutline(buf, width, height, x0, y0, x1, y1, thickness, rgba) {
   const [r, g, b, a] = rgba;
   const cx0 = Math.max(0, Math.floor(x0));
@@ -1692,7 +1827,7 @@ function buildActionCard({
 }
 
 // ==========================================
-// Webhook / Followup / Channel Poster Helpers
+// Webhook / Followup Helpers
 // ==========================================
 async function sendDeferredWebhookResult(interaction, result, { ephemeral = false } = {}) {
   const appId = interaction.application_id;
@@ -1740,34 +1875,6 @@ async function sendFollowupWebhookResult(interaction, result, { ephemeral = true
     }
   } catch (err) {
     console.error('[webhook] Followup POST 通信エラー:', { message: err?.message || String(err) });
-  }
-}
-
-async function postMapToChannel(env, channelId, captionText = '定期戦況マップ') {
-  const { buffer, summaryLine } = await createMergedImageBuffer();
-  const filename = 'jplace-map.png';
-  const payload = buildV2Payload(
-    {
-      file: { name: filename, buffer, description: 'jplace 戦況マップ' },
-      components: buildMapComponents(filename, `${captionText}（${summaryLine}）`),
-    },
-    { ephemeral: false }
-  );
-
-  const res = await fetch(
-    `https://discord.com/api/v10/channels/${encodeURIComponent(channelId)}/messages`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bot ${env.DISCORD_TOKEN}`,
-        ...payload.headers,
-      },
-      body: payload.body,
-    }
-  );
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`チャンネル送信に失敗しました (HTTP ${res.status}): ${errText.slice(0, 300)}`);
   }
 }
 
@@ -2900,9 +3007,7 @@ export default {
   async scheduled(_event, env, ctx) {
     const task = (async () => {
       await registerGlobalCommandsIfNeeded(env);
-      if (CHANNEL_ID) {
-        await postMapToChannel(env, CHANNEL_ID, '定期配信された最新戦況マップ');
-      }
+      await checkAndPostChangedMapToWatchChannel(env, ctx);
     })();
     if (ctx?.waitUntil) {
       ctx.waitUntil(task);
