@@ -49,8 +49,9 @@ const CROP_HEIGHT = 3904 - 364; // 3540
 const SECTOR_COLS = ['A', 'B', 'C'];
 const SECTOR_ROWS = ['1', '2', '3', '4'];
 
-// Tile fetch timeout (ms)
-const TILE_FETCH_TIMEOUT_MS = 1200;
+// Tile fetch & progress throttle settings
+const TILE_FETCH_TIMEOUT_MS = 2500;
+const PROGRESS_EDIT_INTERVAL_MS = 700;
 
 // Discord Permission Bits
 const PERM_ADMINISTRATOR = 1n << 3n;
@@ -326,7 +327,7 @@ const COMMANDS_LIST = [
   {
     type: CMD_TYPE_CHAT_INPUT,
     name: 'ping',
-    description: 'Botの応答状態を確認します',
+    description: 'Botの応答状態とレイテンシ（ms）を確認します',
   },
   {
     type: CMD_TYPE_CHAT_INPUT,
@@ -689,14 +690,22 @@ function infoV2(title, lines, { ephemeral = false, accentColor = 0x4093e4, compo
   };
 }
 
-function progressLogV2(title, logLines, accentColor = 0xf6aa09) {
-  const body = logLines.map((line) => `• ${sanitizeDisplayText(line)}`).join('\n');
+function buildDetailedProgressV2(title, snapshot, extraNote = '', accentColor = 0xf6aa09) {
+  const lines = [
+    `状態: **${sanitizeDisplayText(snapshot.stageLabel)}**（完了 ${snapshot.doneCount}/${snapshot.total}・成功 ${snapshot.okCount}・失敗 ${snapshot.failCount}）`,
+  ];
+  if (snapshot.detailText) {
+    lines.push(snapshot.detailText);
+  }
+  if (extraNote) {
+    lines.push(extraNote);
+  }
   return {
     ephemeral: false,
     components: [
       containerComp({
         accentColor,
-        components: [textComp(`**${sanitizeDisplayText(title)}**\n${body}`)],
+        components: [textComp(`**${sanitizeDisplayText(title)}**\n${sanitizeDisplayText(lines.join('\n'))}`)],
       }),
     ],
   };
@@ -885,7 +894,9 @@ async function ensureWasmReady() {
   return wasmInitPromise;
 }
 
-// フォールバック用 PNG エンコーダ（CRC32 + 無圧縮 DEFLATE ブロック）
+// ==========================================
+// 高速 PNG エンコーダ（Workers ネイティブ CompressionStream('deflate')）
+// ==========================================
 const CRC32_TABLE = (() => {
   const tbl = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -906,16 +917,6 @@ function crc32Bytes(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function adler32Bytes(buf) {
-  let a = 1;
-  let b = 0;
-  for (let i = 0; i < buf.length; i++) {
-    a = (a + buf[i]) % 65521;
-    b = (b + a) % 65521;
-  }
-  return ((b << 16) | a) >>> 0;
-}
-
 function makePngChunk(typeStr, dataBytes) {
   const typeBytes = new TextEncoder().encode(typeStr);
   const len = dataBytes.length;
@@ -932,7 +933,7 @@ function makePngChunk(typeStr, dataBytes) {
   return out;
 }
 
-function encodeRawRgbaToPng(rgbaBuf, width, height) {
+async function encodeRawRgbaToPng(rgbaBuf, width, height) {
   const rowStride = 1 + width * 4;
   const rawScanlines = new Uint8Array(rowStride * height);
   for (let y = 0; y < height; y++) {
@@ -942,36 +943,12 @@ function encodeRawRgbaToPng(rgbaBuf, width, height) {
     rawScanlines.set(rgbaBuf.subarray(srcOffset, srcOffset + width * 4), dstOffset + 1);
   }
 
-  const blocks = [];
-  let totalDeflateLen = 0;
-  let offset = 0;
-  while (offset < rawScanlines.length) {
-    const chunkLen = Math.min(65535, rawScanlines.length - offset);
-    const isFinal = offset + chunkLen >= rawScanlines.length ? 1 : 0;
-    const block = new Uint8Array(5 + chunkLen);
-    block[0] = isFinal;
-    block[1] = chunkLen & 0xff;
-    block[2] = (chunkLen >>> 8) & 0xff;
-    const nlen = (~chunkLen) & 0xffff;
-    block[3] = nlen & 0xff;
-    block[4] = (nlen >>> 8) & 0xff;
-    block.set(rawScanlines.subarray(offset, offset + chunkLen), 5);
-    blocks.push(block);
-    totalDeflateLen += block.length;
-    offset += chunkLen;
-  }
-
-  const zlibData = new Uint8Array(2 + totalDeflateLen + 4);
-  zlibData[0] = 0x78;
-  zlibData[1] = 0x01;
-  let pos = 2;
-  for (const b of blocks) {
-    zlibData.set(b, pos);
-    pos += b.length;
-  }
-  const adler = adler32Bytes(rawScanlines);
-  const zView = new DataView(zlibData.buffer);
-  zView.setUint32(zlibData.length - 4, adler, false);
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  writer.write(rawScanlines);
+  writer.close();
+  const compressedBuf = await new Response(cs.readable).arrayBuffer();
+  const zlibData = new Uint8Array(compressedBuf);
 
   const ihdr = new Uint8Array(13);
   const ihdrView = new DataView(ihdr.buffer);
@@ -1001,15 +978,62 @@ function encodeRawRgbaToPng(rgbaBuf, width, height) {
 }
 
 // ==========================================
-// 画像生成・加工（1200ms タイムアウト + 進捗コールバック + メモリ安全管理）
+// 700msスロットル付き 細かいタイル取得ログ
 // ==========================================
-async function fetchTileEntries(timeoutMs = TILE_FETCH_TIMEOUT_MS) {
+async function fetchTileEntriesWithProgress(onProgress, timeoutMs = TILE_FETCH_TIMEOUT_MS) {
+  const total = 16;
+  let doneCount = 0;
+  let okCount = 0;
+  let failCount = 0;
+  const recentEvents = [];
+  let lastEditAt = 0;
+  let pendingTimer = null;
+
+  const buildSnapshot = (stageLabel) => ({
+    stageLabel,
+    doneCount,
+    okCount,
+    failCount,
+    total,
+    detailText: recentEvents.slice(-5).join('\n'),
+  });
+
+  const emitNow = async (stageLabel) => {
+    lastEditAt = Date.now();
+    if (typeof onProgress === 'function') {
+      await onProgress(buildSnapshot(stageLabel));
+    }
+  };
+
+  const scheduleThrottled = async (stageLabel, force = false) => {
+    const now = Date.now();
+    if (force || now - lastEditAt >= PROGRESS_EDIT_INTERVAL_MS) {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+      await emitNow(stageLabel);
+      return;
+    }
+    if (!pendingTimer && typeof onProgress === 'function') {
+      const waitMs = Math.max(50, PROGRESS_EDIT_INTERVAL_MS - (now - lastEditAt));
+      pendingTimer = setTimeout(async () => {
+        pendingTimer = null;
+        await emitNow(stageLabel);
+      }, waitMs);
+    }
+  };
+
+  await emitNow('タイル取得開始');
+
   const tasks = [];
   for (let y = 0; y < 4; y++) {
     for (let x = 0; x < 4; x++) {
       const tileX = 1877 + x;
       const tileY = 784 + y;
+      const coordLabel = `${tileX}/${tileY}`;
       const url = `https://backend.wplace.live/files/s0/tiles/${tileX}/${tileY}.png`;
+
       tasks.push(
         (async () => {
           try {
@@ -1017,22 +1041,63 @@ async function fetchTileEntries(timeoutMs = TILE_FETCH_TIMEOUT_MS) {
               typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
                 ? AbortSignal.timeout(timeoutMs)
                 : undefined;
-            const res = await fetch(url, signal ? { signal } : undefined);
-            if (!res.ok) return null;
+            const res = await fetch(url, {
+              ...(signal ? { signal } : {}),
+              headers: {
+                'User-Agent':
+                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                Accept: 'image/png,image/*;q=0.9,*/*;q=0.8',
+                Referer: 'https://wplace.live/',
+                Origin: 'https://wplace.live',
+              },
+            });
+
+            doneCount++;
+            if (!res.ok) {
+              failCount++;
+              recentEvents.push(`× ${coordLabel}: HTTP ${res.status}`);
+              await scheduleThrottled('タイル取得中');
+              return null;
+            }
+
             const ab = await res.arrayBuffer();
+            okCount++;
+            recentEvents.push(`✓ ${coordLabel}: ${Math.max(1, Math.round(ab.byteLength / 1024))}KB`);
+            await scheduleThrottled('タイル取得中');
             return { bytes: new Uint8Array(ab), x, y };
-          } catch {
+          } catch (err) {
+            doneCount++;
+            failCount++;
+            const reason = err?.name === 'TimeoutError' ? 'Timeout' : err?.message || 'Error';
+            recentEvents.push(`× ${coordLabel}: ${reason}`);
+            await scheduleThrottled('タイル取得中');
             return null;
           }
         })()
       );
     }
   }
+
   const settled = await Promise.all(tasks);
-  return settled.filter(Boolean);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+  }
+
+  const tiles = settled.filter(Boolean);
+  await scheduleThrottled('タイル取得完了', true);
+  return {
+    tiles,
+    lastSnapshot: buildSnapshot('タイル取得完了'),
+  };
 }
 
-async function buildMergedRawRgba(onTilesFetched = null) {
+async function fetchTileEntries(timeoutMs = TILE_FETCH_TIMEOUT_MS) {
+  const { tiles } = await fetchTileEntriesWithProgress(null, timeoutMs);
+  return tiles;
+}
+
+async function buildMergedRawRgba(onProgress = null, progressTitle = 'jplace 戦況マップ 生成進捗') {
   const baseBuf = new Uint8Array(CROP_WIDTH * CROP_HEIGHT * 4);
   for (let i = 0; i < baseBuf.length; i += 4) {
     baseBuf[i] = 138;
@@ -1041,9 +1106,31 @@ async function buildMergedRawRgba(onTilesFetched = null) {
     baseBuf[i + 3] = 255;
   }
 
-  const tiles = await fetchTileEntries(TILE_FETCH_TIMEOUT_MS);
-  if (typeof onTilesFetched === 'function') {
-    await onTilesFetched(tiles.length, 16);
+  const { tiles, lastSnapshot } = await fetchTileEntriesWithProgress(
+    typeof onProgress === 'function'
+      ? async (snap) => {
+          await onProgress(buildDetailedProgressV2(progressTitle, snap));
+        }
+      : null,
+    TILE_FETCH_TIMEOUT_MS
+  );
+
+  if (tiles.length === 0) {
+    const reasonText = lastSnapshot.detailText
+      ? `\n${lastSnapshot.detailText}`
+      : '';
+    throw new Error(
+      `タイルを1枚も取得できませんでした（失敗 ${lastSnapshot.failCount}/${lastSnapshot.total}）${reasonText}`
+    );
+  }
+
+  if (typeof onProgress === 'function') {
+    await onProgress(
+      buildDetailedProgressV2(progressTitle, {
+        ...lastSnapshot,
+        stageLabel: '合成・PNG生成中',
+      })
+    );
   }
 
   const canUseWasm = await ensureWasmReady();
@@ -1085,12 +1172,12 @@ async function buildMergedRawRgba(onTilesFetched = null) {
   };
 }
 
-async function createMergedImageBuffer(onTilesFetched = null) {
-  const merged = await buildMergedRawRgba(onTilesFetched);
+async function createMergedImageBuffer(onProgress = null, progressTitle = 'jplace 戦況マップ 生成進捗') {
+  const merged = await buildMergedRawRgba(onProgress, progressTitle);
   try {
     const buffer = merged.wasmImage
       ? merged.wasmImage.get_bytes().buffer
-      : encodeRawRgbaToPng(merged.rgba, merged.width, merged.height);
+      : await encodeRawRgbaToPng(merged.rgba, merged.width, merged.height);
     return { buffer, tileCount: merged.tileCount };
   } finally {
     if (merged.wasmImage) {
@@ -1137,7 +1224,7 @@ async function createHighlightImageBuffer(targetHex6) {
         outImg.free();
       }
     }
-    return encodeRawRgbaToPng(outBuf, width, height);
+    return await encodeRawRgbaToPng(outBuf, width, height);
   } finally {
     if (merged.wasmImage) {
       merged.wasmImage.free();
@@ -1197,8 +1284,12 @@ function computeSectorRect(totalWidth, totalHeight, areaCode) {
   };
 }
 
-async function createSectorImageBuffer(areaCode = null, onTilesFetched = null) {
-  const merged = await buildMergedRawRgba(onTilesFetched);
+async function createSectorImageBuffer(
+  areaCode = null,
+  onProgress = null,
+  progressTitle = 'jplace 区画マップ 生成進捗'
+) {
+  const merged = await buildMergedRawRgba(onProgress, progressTitle);
   try {
     const { width, height, rgba } = merged;
     const buf = new Uint8Array(rgba);
@@ -1226,7 +1317,7 @@ async function createSectorImageBuffer(areaCode = null, onTilesFetched = null) {
           gridImg.free();
         }
       }
-      return { buffer: encodeRawRgbaToPng(buf, width, height), tileCount: merged.tileCount };
+      return { buffer: await encodeRawRgbaToPng(buf, width, height), tileCount: merged.tileCount };
     }
 
     const subW = sector.width;
@@ -1253,7 +1344,7 @@ async function createSectorImageBuffer(areaCode = null, onTilesFetched = null) {
         croppedImg.free();
       }
     }
-    return { buffer: encodeRawRgbaToPng(subBuf, subW, subH), tileCount: merged.tileCount };
+    return { buffer: await encodeRawRgbaToPng(subBuf, subW, subH), tileCount: merged.tileCount };
   } finally {
     if (merged.wasmImage) {
       merged.wasmImage.free();
@@ -1759,6 +1850,39 @@ async function handleMessageContextCommand(interaction, env, ctx) {
 }
 
 // ==========================================
+// /ping 数値計測ハンドラ
+// ==========================================
+async function handlePingCommand(interaction, env, startedAtMs) {
+  const apiStart = performance.now();
+  let apiStatusText = '計測不可';
+  try {
+    const res = await discordApi(env, '/users/@me', { method: 'GET' });
+    const apiMs = Math.round(performance.now() - apiStart);
+    apiStatusText = `${apiMs} ms (HTTP ${res.status})`;
+  } catch (err) {
+    const apiMs = Math.round(performance.now() - apiStart);
+    apiStatusText = `${apiMs} ms (${err?.message || 'error'})`;
+  }
+
+  const workerMs = Math.round(performance.now() - startedAtMs);
+  await sendDeferredWebhookResult(
+    interaction,
+    infoV2(
+      'Pong',
+      [
+        `Worker 処理時間: **${workerMs} ms**`,
+        `Discord API 応答: **${apiStatusText}**`,
+      ],
+      {
+        ephemeral: false,
+        accentColor: 0x13e67b,
+      }
+    ),
+    { ephemeral: false }
+  );
+}
+
+// ==========================================
 // Application Command Handler (type: 2 / 全コマンド Deferred 統一)
 // ==========================================
 function getOptValue(interaction, name) {
@@ -1768,7 +1892,7 @@ function getOptValue(interaction, name) {
 
 const EPHEMERAL_COMMANDS = new Set(['register', 'help', 'color_match', 'setup_color_roles']);
 
-async function handleApplicationCommand(interaction, env, ctx) {
+async function handleApplicationCommand(interaction, env, ctx, startedAtMs = performance.now()) {
   const cmdType = interaction.data?.type ?? CMD_TYPE_CHAT_INPUT;
   if (cmdType === CMD_TYPE_MESSAGE) {
     return handleMessageContextCommand(interaction, env, ctx);
@@ -1784,14 +1908,7 @@ async function handleApplicationCommand(interaction, env, ctx) {
   const bgTask = (async () => {
     try {
       if (cmdName === 'ping') {
-        await sendDeferredWebhookResult(
-          interaction,
-          infoV2('Pong', ['Jpace-bot v2 は正常に応答しています。'], {
-            ephemeral: false,
-            accentColor: 0x13e67b,
-          }),
-          { ephemeral: false }
-        );
+        await handlePingCommand(interaction, env, startedAtMs);
         return;
       }
 
@@ -1862,23 +1979,13 @@ async function handleApplicationCommand(interaction, env, ctx) {
       }
 
       if (cmdName === 'now') {
-        const logLines = [
-          `タイル取得中（4x4 / 16タイル、制限 ${TILE_FETCH_TIMEOUT_MS}ms）...`,
-        ];
-        await sendDeferredWebhookResult(
-          interaction,
-          progressLogV2('jplace 戦況マップ 生成進捗', logLines),
-          { ephemeral: false }
+        const progressTitle = 'jplace 戦況マップ 生成進捗';
+        const { buffer, tileCount } = await createMergedImageBuffer(
+          async (progressResult) => {
+            await sendDeferredWebhookResult(interaction, progressResult, { ephemeral: false });
+          },
+          progressTitle
         );
-
-        const { buffer, tileCount } = await createMergedImageBuffer(async (fetchedCount, totalCount) => {
-          logLines.push(`タイル取得完了: ${fetchedCount}/${totalCount}枚 → 合成・PNG生成中...`);
-          await sendDeferredWebhookResult(
-            interaction,
-            progressLogV2('jplace 戦況マップ 生成進捗', logLines),
-            { ephemeral: false }
-          );
-        });
 
         const filename = 'jplace-map.png';
         await sendDeferredWebhookResult(
@@ -1960,26 +2067,13 @@ async function handleApplicationCommand(interaction, env, ctx) {
           return;
         }
         const normArea = areaOpt ? String(areaOpt).toUpperCase() : null;
-        const targetLabel = normArea ? `区画 ${normArea}` : '全体 12区画グリッド';
-        const logLines = [
-          `タイル取得中（${targetLabel}、制限 ${TILE_FETCH_TIMEOUT_MS}ms）...`,
-        ];
-        await sendDeferredWebhookResult(
-          interaction,
-          progressLogV2('jplace 区画マップ 生成進捗', logLines),
-          { ephemeral: false }
-        );
-
+        const progressTitle = `jplace 区画マップ 生成進捗（${normArea || '全体グリッド'}）`;
         const { buffer, tileCount } = await createSectorImageBuffer(
           normArea,
-          async (fetchedCount, totalCount) => {
-            logLines.push(`タイル取得完了: ${fetchedCount}/${totalCount}枚 → 区画加工中...`);
-            await sendDeferredWebhookResult(
-              interaction,
-              progressLogV2('jplace 区画マップ 生成進捗', logLines),
-              { ephemeral: false }
-            );
-          }
+          async (progressResult) => {
+            await sendDeferredWebhookResult(interaction, progressResult, { ephemeral: false });
+          },
+          progressTitle
         );
 
         const filename = normArea ? `sector-${normArea}.png` : 'sector-grid.png';
@@ -2555,7 +2649,6 @@ async function handleMessageComponent(interaction, env, ctx) {
 
         if (op === 'act_accept' || op === 'act_reject') {
           if (!memberRoleSet.has(toRoleId)) {
-            // 元の外交メッセージは上書きせず、フォローアップ（ephemeral）で通知
             await sendFollowupWebhookResult(
               interaction,
               errorV2('この操作は相手国ロールを所持しているメンバーのみ実行できます。', true),
@@ -2670,6 +2763,8 @@ async function handleMessageComponent(interaction, env, ctx) {
 // ==========================================
 export default {
   async fetch(request, env, ctx) {
+    const startedAtMs = performance.now();
+
     if (request.method === 'GET') {
       if (ctx?.waitUntil) {
         ctx.waitUntil(registerGlobalCommandsIfNeeded(env));
@@ -2715,7 +2810,7 @@ export default {
     }
 
     if (interaction.type === INTERACTION_APPLICATION_COMMAND) {
-      return await handleApplicationCommand(interaction, env, ctx);
+      return await handleApplicationCommand(interaction, env, ctx, startedAtMs);
     }
 
     if (interaction.type === INTERACTION_MESSAGE_COMPONENT) {
