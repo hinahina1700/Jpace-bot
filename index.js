@@ -1,5 +1,3 @@
-import * as photonMod from 'photon-wasm';
-
 const CHANNEL_ID = '1507371465744580739';
 
 // Discord Interaction Types & Response Types
@@ -828,74 +826,7 @@ async function registerGlobalCommandsIfNeeded(env) {
 }
 
 // ==========================================
-// Wasm 初期化管理（__wbindgen_malloc 対策）
-// ==========================================
-const PhotonImageCtor =
-  photonMod?.PhotonImage || photonMod?.default?.PhotonImage || null;
-
-let wasmInitPromise = null;
-let wasmReady = false;
-let wasmInitFailed = false;
-
-async function ensureWasmReady() {
-  if (wasmReady) return true;
-  if (wasmInitFailed) return false;
-
-  if (!wasmInitPromise) {
-    wasmInitPromise = (async () => {
-      try {
-        const candidates = [
-          photonMod?.default,
-          photonMod?.init,
-          photonMod?.initSync,
-          photonMod?.default?.default,
-        ].filter((fn) => typeof fn === 'function');
-
-        for (const fn of candidates) {
-          try {
-            const out = fn();
-            if (out && typeof out.then === 'function') {
-              await out;
-            }
-          } catch {
-            // 引数必須の init 関数の場合は次の候補へ進む
-          }
-        }
-
-        if (typeof PhotonImageCtor === 'function') {
-          try {
-            const probe = new PhotonImageCtor(new Uint8Array([138, 172, 246, 255]), 1, 1);
-            try {
-              probe.get_raw_pixels();
-              wasmReady = true;
-              return true;
-            } finally {
-              probe.free();
-            }
-          } catch (err) {
-            console.warn('[wasm] PhotonImage 初期化プローブ失敗（フォールバックへ切替）:', {
-              message: err?.message || String(err),
-            });
-          }
-        }
-
-        wasmInitFailed = true;
-        return false;
-      } catch (err) {
-        console.warn('[wasm] Wasm 初期化に失敗（フォールバックへ切替）:', {
-          message: err?.message || String(err),
-        });
-        wasmInitFailed = true;
-        return false;
-      }
-    })();
-  }
-
-  return wasmInitPromise;
-}
-
-// ==========================================
-// 高速 PNG エンコーダ（Workers ネイティブ CompressionStream('deflate')）
+// 純 JS PNG デコーダ & エンコーダ（Workers ネイティブ zlib 使用）
 // ==========================================
 const CRC32_TABLE = (() => {
   const tbl = new Uint32Array(256);
@@ -933,29 +864,184 @@ function makePngChunk(typeStr, dataBytes) {
   return out;
 }
 
+async function zlibDeflate(rawBytes) {
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  writer.write(rawBytes);
+  writer.close();
+  const buf = await new Response(cs.readable).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+async function zlibInflate(compressedBytes) {
+  const ds = new DecompressionStream('deflate');
+  const writer = ds.writable.getWriter();
+  writer.write(compressedBytes);
+  writer.close();
+  const buf = await new Response(ds.readable).arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+async function decodePngToRgba(pngBytes) {
+  const view = new DataView(pngBytes.buffer, pngBytes.byteOffset, pngBytes.byteLength);
+  if (
+    pngBytes.length < 33 ||
+    pngBytes[0] !== 137 ||
+    pngBytes[1] !== 80 ||
+    pngBytes[2] !== 78 ||
+    pngBytes[3] !== 71
+  ) {
+    throw new Error('不正なPNGヘッダです');
+  }
+
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 8;
+  let colorType = 6;
+  let palette = null;
+  let trns = null;
+  const idatChunks = [];
+  let totalIdatLen = 0;
+
+  while (offset + 8 <= pngBytes.length) {
+    const length = view.getUint32(offset, false);
+    const type = String.fromCharCode(
+      pngBytes[offset + 4],
+      pngBytes[offset + 5],
+      pngBytes[offset + 6],
+      pngBytes[offset + 7]
+    );
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > pngBytes.length) break;
+    const chunkData = pngBytes.subarray(dataStart, dataEnd);
+
+    if (type === 'IHDR') {
+      const ihdrView = new DataView(chunkData.buffer, chunkData.byteOffset, chunkData.byteLength);
+      width = ihdrView.getUint32(0, false);
+      height = ihdrView.getUint32(4, false);
+      bitDepth = chunkData[8];
+      colorType = chunkData[9];
+      const interlace = chunkData[12];
+      if (bitDepth !== 8 || interlace !== 0) {
+        throw new Error(`未対応のPNG形式です (depth=${bitDepth}, interlace=${interlace})`);
+      }
+    } else if (type === 'PLTE') {
+      palette = chunkData;
+    } else if (type === 'tRNS') {
+      trns = chunkData;
+    } else if (type === 'IDAT') {
+      idatChunks.push(chunkData);
+      totalIdatLen += chunkData.length;
+    } else if (type === 'IEND') {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+
+  const compressed = new Uint8Array(totalIdatLen);
+  let pos = 0;
+  for (const c of idatChunks) {
+    compressed.set(c, pos);
+    pos += c.length;
+  }
+
+  const raw = await zlibInflate(compressed);
+  const channels =
+    colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 3 ? 1 : 1;
+  const bpp = channels;
+  const stride = width * bpp;
+  const unfiltered = new Uint8Array(height * stride);
+
+  let srcPos = 0;
+  for (let y = 0; y < height; y++) {
+    const filterType = raw[srcPos++];
+    const rowStart = y * stride;
+    const prevRowStart = (y - 1) * stride;
+
+    for (let x = 0; x < stride; x++) {
+      const val = raw[srcPos++];
+      const a = x >= bpp ? unfiltered[rowStart + x - bpp] : 0;
+      const b = y > 0 ? unfiltered[prevRowStart + x] : 0;
+      const c = y > 0 && x >= bpp ? unfiltered[prevRowStart + x - bpp] : 0;
+
+      let recon = val;
+      if (filterType === 1) recon = (val + a) & 0xff;
+      else if (filterType === 2) recon = (val + b) & 0xff;
+      else if (filterType === 3) recon = (val + ((a + b) >>> 1)) & 0xff;
+      else if (filterType === 4) recon = (val + paethPredictor(a, b, c)) & 0xff;
+      unfiltered[rowStart + x] = recon;
+    }
+  }
+
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0, p = 0; i < width * height; i++, p += 4) {
+    if (colorType === 6) {
+      const s = i * 4;
+      rgba[p] = unfiltered[s];
+      rgba[p + 1] = unfiltered[s + 1];
+      rgba[p + 2] = unfiltered[s + 2];
+      rgba[p + 3] = unfiltered[s + 3];
+    } else if (colorType === 2) {
+      const s = i * 3;
+      rgba[p] = unfiltered[s];
+      rgba[p + 1] = unfiltered[s + 1];
+      rgba[p + 2] = unfiltered[s + 2];
+      rgba[p + 3] = 255;
+    } else if (colorType === 3 && palette) {
+      const idx = unfiltered[i];
+      rgba[p] = palette[idx * 3] || 0;
+      rgba[p + 1] = palette[idx * 3 + 1] || 0;
+      rgba[p + 2] = palette[idx * 3 + 2] || 0;
+      rgba[p + 3] = trns && idx < trns.length ? trns[idx] : 255;
+    } else if (colorType === 4) {
+      const s = i * 2;
+      const g = unfiltered[s];
+      rgba[p] = g;
+      rgba[p + 1] = g;
+      rgba[p + 2] = g;
+      rgba[p + 3] = unfiltered[s + 1];
+    } else {
+      const g = unfiltered[i];
+      rgba[p] = g;
+      rgba[p + 1] = g;
+      rgba[p + 2] = g;
+      rgba[p + 3] = 255;
+    }
+  }
+
+  return { width, height, rgba };
+}
+
 async function encodeRawRgbaToPng(rgbaBuf, width, height) {
   const rowStride = 1 + width * 4;
   const rawScanlines = new Uint8Array(rowStride * height);
   for (let y = 0; y < height; y++) {
     const dstOffset = y * rowStride;
-    rawScanlines[dstOffset] = 0; // filter type 0
+    rawScanlines[dstOffset] = 0;
     const srcOffset = y * width * 4;
     rawScanlines.set(rgbaBuf.subarray(srcOffset, srcOffset + width * 4), dstOffset + 1);
   }
 
-  const cs = new CompressionStream('deflate');
-  const writer = cs.writable.getWriter();
-  writer.write(rawScanlines);
-  writer.close();
-  const compressedBuf = await new Response(cs.readable).arrayBuffer();
-  const zlibData = new Uint8Array(compressedBuf);
+  const zlibData = await zlibDeflate(rawScanlines);
 
   const ihdr = new Uint8Array(13);
   const ihdrView = new DataView(ihdr.buffer);
   ihdrView.setUint32(0, width, false);
   ihdrView.setUint32(4, height, false);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -975,6 +1061,38 @@ async function encodeRawRgbaToPng(rgbaBuf, width, height) {
   p += idatChunk.length;
   png.set(iendChunk, p);
   return png.buffer;
+}
+
+function blendRgbaOver(dstRgba, dstW, dstH, srcRgba, srcW, srcH, offsetX, offsetY) {
+  const startX = Math.max(0, -offsetX);
+  const startY = Math.max(0, -offsetY);
+  const endX = Math.min(srcW, dstW - offsetX);
+  const endY = Math.min(srcH, dstH - offsetY);
+
+  for (let sy = startY; sy < endY; sy++) {
+    const dy = sy + offsetY;
+    const dstRow = dy * dstW * 4;
+    const srcRow = sy * srcW * 4;
+    for (let sx = startX; sx < endX; sx++) {
+      const sIdx = srcRow + sx * 4;
+      const sa = srcRgba[sIdx + 3];
+      if (sa === 0) continue;
+
+      const dIdx = dstRow + (sx + offsetX) * 4;
+      if (sa === 255) {
+        dstRgba[dIdx] = srcRgba[sIdx];
+        dstRgba[dIdx + 1] = srcRgba[sIdx + 1];
+        dstRgba[dIdx + 2] = srcRgba[sIdx + 2];
+        dstRgba[dIdx + 3] = 255;
+      } else {
+        const invA = 255 - sa;
+        dstRgba[dIdx] = (srcRgba[sIdx] * sa + dstRgba[dIdx] * invA) / 255;
+        dstRgba[dIdx + 1] = (srcRgba[sIdx + 1] * sa + dstRgba[dIdx + 1] * invA) / 255;
+        dstRgba[dIdx + 2] = (srcRgba[sIdx + 2] * sa + dstRgba[dIdx + 2] * invA) / 255;
+        dstRgba[dIdx + 3] = 255;
+      }
+    }
+  }
 }
 
 // ==========================================
@@ -1085,16 +1203,17 @@ async function fetchTileEntriesWithProgress(onProgress, timeoutMs = TILE_FETCH_T
   }
 
   const tiles = settled.filter(Boolean);
+  console.log('[tiles] 取得結果サマリー', {
+    okCount,
+    failCount,
+    events: recentEvents,
+  });
+
   await scheduleThrottled('タイル取得完了', true);
   return {
     tiles,
     lastSnapshot: buildSnapshot('タイル取得完了'),
   };
-}
-
-async function fetchTileEntries(timeoutMs = TILE_FETCH_TIMEOUT_MS) {
-  const { tiles } = await fetchTileEntriesWithProgress(null, timeoutMs);
-  return tiles;
 }
 
 async function buildMergedRawRgba(onProgress = null, progressTitle = 'jplace 戦況マップ 生成進捗') {
@@ -1116,9 +1235,7 @@ async function buildMergedRawRgba(onProgress = null, progressTitle = 'jplace 戦
   );
 
   if (tiles.length === 0) {
-    const reasonText = lastSnapshot.detailText
-      ? `\n${lastSnapshot.detailText}`
-      : '';
+    const reasonText = lastSnapshot.detailText ? `\n${lastSnapshot.detailText}` : '';
     throw new Error(
       `タイルを1枚も取得できませんでした（失敗 ${lastSnapshot.failCount}/${lastSnapshot.total}）${reasonText}`
     );
@@ -1128,36 +1245,32 @@ async function buildMergedRawRgba(onProgress = null, progressTitle = 'jplace 戦
     await onProgress(
       buildDetailedProgressV2(progressTitle, {
         ...lastSnapshot,
-        stageLabel: '合成・PNG生成中',
+        stageLabel: 'PNGデコード・合成中',
       })
     );
   }
 
-  const canUseWasm = await ensureWasmReady();
-
-  if (canUseWasm && typeof PhotonImageCtor === 'function') {
-    const canvas = new PhotonImageCtor(baseBuf, CROP_WIDTH, CROP_HEIGHT);
+  let decodedCount = 0;
+  for (const item of tiles) {
     try {
-      for (const item of tiles) {
-        const tileImg = PhotonImageCtor.new_from_byteslice(item.bytes);
-        try {
-          const posX = item.x * 1000 - CROP_X;
-          const posY = item.y * 1000 - CROP_Y;
-          canvas.blend(tileImg, posX, posY, 'over');
-        } finally {
-          tileImg.free();
-        }
-      }
-      return {
-        width: canvas.get_width(),
-        height: canvas.get_height(),
-        rgba: new Uint8Array(canvas.get_raw_pixels()),
-        tileCount: tiles.length,
-        wasmImage: canvas,
-      };
+      const decoded = await decodePngToRgba(item.bytes);
+      const posX = item.x * 1000 - CROP_X;
+      const posY = item.y * 1000 - CROP_Y;
+      blendRgbaOver(
+        baseBuf,
+        CROP_WIDTH,
+        CROP_HEIGHT,
+        decoded.rgba,
+        decoded.width,
+        decoded.height,
+        posX,
+        posY
+      );
+      decodedCount++;
     } catch (err) {
-      canvas.free();
-      console.warn('[map] Wasm 合成中にエラーが発生したためフォールバックします:', {
+      console.warn('[map] タイルPNGデコード失敗:', {
+        x: item.x,
+        y: item.y,
         message: err?.message || String(err),
       });
     }
@@ -1167,69 +1280,47 @@ async function buildMergedRawRgba(onProgress = null, progressTitle = 'jplace 戦
     width: CROP_WIDTH,
     height: CROP_HEIGHT,
     rgba: baseBuf,
-    tileCount: tiles.length,
-    wasmImage: null,
+    tileCount: decodedCount,
+    summaryLine: `取得 ${lastSnapshot.okCount}/${lastSnapshot.total}・合成 ${decodedCount}枚（失敗 ${lastSnapshot.failCount}）`,
   };
 }
 
 async function createMergedImageBuffer(onProgress = null, progressTitle = 'jplace 戦況マップ 生成進捗') {
   const merged = await buildMergedRawRgba(onProgress, progressTitle);
-  try {
-    const buffer = merged.wasmImage
-      ? merged.wasmImage.get_bytes().buffer
-      : await encodeRawRgbaToPng(merged.rgba, merged.width, merged.height);
-    return { buffer, tileCount: merged.tileCount };
-  } finally {
-    if (merged.wasmImage) {
-      merged.wasmImage.free();
-    }
-  }
+  const buffer = await encodeRawRgbaToPng(merged.rgba, merged.width, merged.height);
+  return { buffer, tileCount: merged.tileCount, summaryLine: merged.summaryLine };
 }
 
 async function createHighlightImageBuffer(targetHex6) {
   const targetRgb = hexToRgb(targetHex6);
   const merged = await buildMergedRawRgba();
-  try {
-    const { width, height, rgba } = merged;
-    const outBuf = new Uint8Array(rgba.length);
-    const tr = targetRgb ? targetRgb[0] : -1;
-    const tg = targetRgb ? targetRgb[1] : -1;
-    const tb = targetRgb ? targetRgb[2] : -1;
+  const { width, height, rgba } = merged;
+  const outBuf = new Uint8Array(rgba.length);
+  const tr = targetRgb ? targetRgb[0] : -1;
+  const tg = targetRgb ? targetRgb[1] : -1;
+  const tb = targetRgb ? targetRgb[2] : -1;
 
-    for (let i = 0; i < rgba.length; i += 4) {
-      const r = rgba[i];
-      const g = rgba[i + 1];
-      const b = rgba[i + 2];
-      const a = rgba[i + 3];
+  for (let i = 0; i < rgba.length; i += 4) {
+    const r = rgba[i];
+    const g = rgba[i + 1];
+    const b = rgba[i + 2];
+    const a = rgba[i + 3];
 
-      if (r === tr && g === tg && b === tb) {
-        outBuf[i] = r;
-        outBuf[i + 1] = g;
-        outBuf[i + 2] = b;
-        outBuf[i + 3] = a;
-      } else {
-        const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
-        outBuf[i] = gray;
-        outBuf[i + 1] = gray;
-        outBuf[i + 2] = gray;
-        outBuf[i + 3] = a;
-      }
-    }
-
-    if (merged.wasmImage && typeof PhotonImageCtor === 'function') {
-      const outImg = new PhotonImageCtor(outBuf, width, height);
-      try {
-        return outImg.get_bytes().buffer;
-      } finally {
-        outImg.free();
-      }
-    }
-    return await encodeRawRgbaToPng(outBuf, width, height);
-  } finally {
-    if (merged.wasmImage) {
-      merged.wasmImage.free();
+    if (r === tr && g === tg && b === tb) {
+      outBuf[i] = r;
+      outBuf[i + 1] = g;
+      outBuf[i + 2] = b;
+      outBuf[i + 3] = a;
+    } else {
+      const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+      outBuf[i] = gray;
+      outBuf[i + 1] = gray;
+      outBuf[i + 2] = gray;
+      outBuf[i + 3] = a;
     }
   }
+
+  return await encodeRawRgbaToPng(outBuf, width, height);
 }
 
 function drawRectOutline(buf, width, height, x0, y0, x1, y1, thickness, rgba) {
@@ -1290,66 +1381,51 @@ async function createSectorImageBuffer(
   progressTitle = 'jplace 区画マップ 生成進捗'
 ) {
   const merged = await buildMergedRawRgba(onProgress, progressTitle);
-  try {
-    const { width, height, rgba } = merged;
-    const buf = new Uint8Array(rgba);
-    const sector = computeSectorRect(width, height, areaCode);
+  const { width, height, rgba } = merged;
+  const buf = new Uint8Array(rgba);
+  const sector = computeSectorRect(width, height, areaCode);
 
-    if (!sector) {
-      const cols = SECTOR_COLS.length;
-      const rows = SECTOR_ROWS.length;
-      for (let c = 0; c < cols; c++) {
-        for (let r = 0; r < rows; r++) {
-          const x0 = Math.round((c * width) / cols);
-          const y0 = Math.round((r * height) / rows);
-          const x1 = Math.round(((c + 1) * width) / cols) - 1;
-          const y1 = Math.round(((r + 1) * height) / rows) - 1;
-          drawRectOutline(buf, width, height, x0, y0, x1, y1, 4, [255, 255, 255, 235]);
-          drawRectOutline(buf, width, height, x0 + 4, y0 + 4, x1 - 4, y1 - 4, 2, [20, 24, 32, 225]);
-        }
-      }
-
-      if (merged.wasmImage && typeof PhotonImageCtor === 'function') {
-        const gridImg = new PhotonImageCtor(buf, width, height);
-        try {
-          return { buffer: gridImg.get_bytes().buffer, tileCount: merged.tileCount };
-        } finally {
-          gridImg.free();
-        }
-      }
-      return { buffer: await encodeRawRgbaToPng(buf, width, height), tileCount: merged.tileCount };
-    }
-
-    const subW = sector.width;
-    const subH = sector.height;
-    const subBuf = new Uint8Array(subW * subH * 4);
-    for (let dy = 0; dy < subH; dy++) {
-      const sy = sector.y + dy;
-      for (let dx = 0; dx < subW; dx++) {
-        const sx = sector.x + dx;
-        const srcIdx = (sy * width + sx) * 4;
-        const dstIdx = (dy * subW + dx) * 4;
-        subBuf[dstIdx] = buf[srcIdx];
-        subBuf[dstIdx + 1] = buf[srcIdx + 1];
-        subBuf[dstIdx + 2] = buf[srcIdx + 2];
-        subBuf[dstIdx + 3] = buf[srcIdx + 3];
+  if (!sector) {
+    const cols = SECTOR_COLS.length;
+    const rows = SECTOR_ROWS.length;
+    for (let c = 0; c < cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        const x0 = Math.round((c * width) / cols);
+        const y0 = Math.round((r * height) / rows);
+        const x1 = Math.round(((c + 1) * width) / cols) - 1;
+        const y1 = Math.round(((r + 1) * height) / rows) - 1;
+        drawRectOutline(buf, width, height, x0, y0, x1, y1, 4, [255, 255, 255, 235]);
+        drawRectOutline(buf, width, height, x0 + 4, y0 + 4, x1 - 4, y1 - 4, 2, [20, 24, 32, 225]);
       }
     }
+    return {
+      buffer: await encodeRawRgbaToPng(buf, width, height),
+      tileCount: merged.tileCount,
+      summaryLine: merged.summaryLine,
+    };
+  }
 
-    if (merged.wasmImage && typeof PhotonImageCtor === 'function') {
-      const croppedImg = new PhotonImageCtor(subBuf, subW, subH);
-      try {
-        return { buffer: croppedImg.get_bytes().buffer, tileCount: merged.tileCount };
-      } finally {
-        croppedImg.free();
-      }
-    }
-    return { buffer: await encodeRawRgbaToPng(subBuf, subW, subH), tileCount: merged.tileCount };
-  } finally {
-    if (merged.wasmImage) {
-      merged.wasmImage.free();
+  const subW = sector.width;
+  const subH = sector.height;
+  const subBuf = new Uint8Array(subW * subH * 4);
+  for (let dy = 0; dy < subH; dy++) {
+    const sy = sector.y + dy;
+    for (let dx = 0; dx < subW; dx++) {
+      const sx = sector.x + dx;
+      const srcIdx = (sy * width + sx) * 4;
+      const dstIdx = (dy * subW + dx) * 4;
+      subBuf[dstIdx] = buf[srcIdx];
+      subBuf[dstIdx + 1] = buf[srcIdx + 1];
+      subBuf[dstIdx + 2] = buf[srcIdx + 2];
+      subBuf[dstIdx + 3] = buf[srcIdx + 3];
     }
   }
+
+  return {
+    buffer: await encodeRawRgbaToPng(subBuf, subW, subH),
+    tileCount: merged.tileCount,
+    summaryLine: merged.summaryLine,
+  };
 }
 
 // ==========================================
@@ -1668,12 +1744,12 @@ async function sendFollowupWebhookResult(interaction, result, { ephemeral = true
 }
 
 async function postMapToChannel(env, channelId, captionText = '定期戦況マップ') {
-  const { buffer } = await createMergedImageBuffer();
+  const { buffer, summaryLine } = await createMergedImageBuffer();
   const filename = 'jplace-map.png';
   const payload = buildV2Payload(
     {
       file: { name: filename, buffer, description: 'jplace 戦況マップ' },
-      components: buildMapComponents(filename, captionText),
+      components: buildMapComponents(filename, `${captionText}（${summaryLine}）`),
     },
     { ephemeral: false }
   );
@@ -1980,7 +2056,7 @@ async function handleApplicationCommand(interaction, env, ctx, startedAtMs = per
 
       if (cmdName === 'now') {
         const progressTitle = 'jplace 戦況マップ 生成進捗';
-        const { buffer, tileCount } = await createMergedImageBuffer(
+        const { buffer, summaryLine } = await createMergedImageBuffer(
           async (progressResult) => {
             await sendDeferredWebhookResult(interaction, progressResult, { ephemeral: false });
           },
@@ -1992,10 +2068,7 @@ async function handleApplicationCommand(interaction, env, ctx, startedAtMs = per
           interaction,
           {
             file: { name: filename, buffer, description: 'jplace 戦況マップ' },
-            components: buildMapComponents(
-              filename,
-              `最新のタイル合成マップを表示中（取得タイル: ${tileCount}/16枚）`
-            ),
+            components: buildMapComponents(filename, summaryLine),
           },
           { ephemeral: false }
         );
@@ -2068,7 +2141,7 @@ async function handleApplicationCommand(interaction, env, ctx, startedAtMs = per
         }
         const normArea = areaOpt ? String(areaOpt).toUpperCase() : null;
         const progressTitle = `jplace 区画マップ 生成進捗（${normArea || '全体グリッド'}）`;
-        const { buffer, tileCount } = await createSectorImageBuffer(
+        const { buffer, summaryLine } = await createSectorImageBuffer(
           normArea,
           async (progressResult) => {
             await sendDeferredWebhookResult(interaction, progressResult, { ephemeral: false });
@@ -2078,8 +2151,8 @@ async function handleApplicationCommand(interaction, env, ctx, startedAtMs = per
 
         const filename = normArea ? `sector-${normArea}.png` : 'sector-grid.png';
         const caption = normArea
-          ? `区画 ${normArea} の拡大マップ（全体 3x4 分割のうち ${normArea}・取得 ${tileCount}/16枚）`
-          : `全体マップ（横3列 A〜C × 縦4行 1〜4 の12区画グリッド・取得 ${tileCount}/16枚）`;
+          ? `区画 ${normArea} の拡大マップ（全体 3x4 分割のうち ${normArea}・${summaryLine}）`
+          : `全体マップ（横3列 A〜C × 縦4行 1〜4 の12区画グリッド・${summaryLine}）`;
         await sendDeferredWebhookResult(
           interaction,
           {
@@ -2595,11 +2668,11 @@ async function handleMessageComponent(interaction, env, ctx) {
   const bgUpdateTask = (async () => {
     try {
       if (customId === 'map_refresh') {
-        const { buffer } = await createMergedImageBuffer();
+        const { buffer, summaryLine } = await createMergedImageBuffer();
         const filename = 'jplace-map.png';
         await sendDeferredWebhookResult(interaction, {
           file: { name: filename, buffer, description: 'jplace 戦況マップ' },
-          components: buildMapComponents(filename, '最新タイルに更新しました'),
+          components: buildMapComponents(filename, `最新タイルに更新しました（${summaryLine}）`),
         });
         return;
       }
@@ -2607,11 +2680,11 @@ async function handleMessageComponent(interaction, env, ctx) {
       if (customId === 'sector_select') {
         const selected = interaction.data?.values?.[0] || null;
         const normArea = selected && /^[ABC][1234]$/.test(selected) ? selected : null;
-        const { buffer } = await createSectorImageBuffer(normArea);
+        const { buffer, summaryLine } = await createSectorImageBuffer(normArea);
         const filename = normArea ? `sector-${normArea}.png` : 'sector-grid.png';
         const caption = normArea
-          ? `区画 ${normArea} の拡大マップ（全体 3x4 分割のうち ${normArea}）`
-          : '全体マップ（横3列 A〜C × 縦4行 1〜4 の12区画グリッド）';
+          ? `区画 ${normArea} の拡大マップ（全体 3x4 分割のうち ${normArea}・${summaryLine}）`
+          : `全体マップ（横3列 A〜C × 縦4行 1〜4 の12区画グリッド・${summaryLine}）`;
         await sendDeferredWebhookResult(interaction, {
           file: { name: filename, buffer, description: caption },
           components: buildSectorCardComponents(filename, caption, normArea),
