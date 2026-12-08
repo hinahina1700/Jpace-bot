@@ -43,10 +43,10 @@ const OPT_USER = 6;
 const OPT_ROLE = 8;
 
 // Map / Sector Constants (2944 x 3540 -> 3 cols x 4 rows = 12 sectors)
-const CROP_X = 922;
-const CROP_Y = 364;
-const CROP_WIDTH = 3866 - 922;  // 2944
-const CROP_HEIGHT = 3904 - 364; // 3540
+const CROP_X = 822;
+const CROP_Y = 264;
+const CROP_WIDTH = 3966 - 822;  // 3144
+const CROP_HEIGHT = 4000 - 264; // 3736
 const SECTOR_COLS = ['A', 'B', 'C'];
 const SECTOR_ROWS = ['1', '2', '3', '4'];
 
@@ -2183,16 +2183,17 @@ async function handleApplicationCommand(interaction, env, ctx, startedAtMs = per
       }
 
       if (cmdName === 'post_now') {
-        if (!CHANNEL_ID) {
-          await sendDeferredWebhookResult(interaction, errorV2('送信先 CHANNEL_ID が未設定です。', true), {
+        const targetChannelId = WATCH_CHANNEL_ID || CHANNEL_ID;
+        if (!targetChannelId) {
+          await sendDeferredWebhookResult(interaction, errorV2('送信先チャンネルIDが未設定です。', true), {
             ephemeral: true,
           });
           return;
         }
-        await postMapToChannel(env, CHANNEL_ID, '手動送信された最新戦況マップ');
+        await postMapToChannel(env, targetChannelId, '手動送信された最新戦況マップ');
         await sendDeferredWebhookResult(
           interaction,
-          infoV2('送信完了', [`チャンネル <#${CHANNEL_ID}> へ最新戦況マップを送信しました。`], {
+          infoV2('送信完了', [`チャンネル <#${targetChannelId}> へ最新戦況マップを送信しました。`], {
             ephemeral: false,
             accentColor: 0x13e67b,
           }),
