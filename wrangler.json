@@ -2,6 +2,9 @@
   "name": "jpace-bot",
   "main": "index.js",
   "compatibility_date": "2026-01-01",
+  "triggers": {
+    "crons": ["0 */4 * * *"]
+  },
   "observability": {
     "logs": {
       "enabled": true,

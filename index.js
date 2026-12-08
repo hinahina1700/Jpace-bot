@@ -2772,18 +2772,50 @@ async function handleMessageComponent(interaction, env, ctx) {
     );
   }
 
+  if (customId === 'map_refresh') {
+    const bgTask = (async () => {
+      try {
+        const targetChannelId = interaction.channel_id || interaction.message?.channel_id;
+        if (!targetChannelId) {
+          await sendDeferredWebhookResult(
+            interaction,
+            errorV2('送信先チャンネルを特定できませんでした。', true),
+            { ephemeral: true }
+          );
+          return;
+        }
+
+        await postMapToChannel(env, targetChannelId, '手動更新された最新戦況マップ');
+        await sendDeferredWebhookResult(
+          interaction,
+          infoV2(
+            '送信完了',
+            [`<#${targetChannelId}> に最新戦況マップを新しく送信しました。`],
+            { ephemeral: true, accentColor: 0x13e67b }
+          ),
+          { ephemeral: true }
+        );
+      } catch (err) {
+        await sendDeferredWebhookResult(
+          interaction,
+          errorV2(err?.message || '最新マップの送信に失敗しました。', true),
+          { ephemeral: true }
+        );
+      }
+    })();
+
+    if (ctx?.waitUntil) ctx.waitUntil(bgTask);
+    return new Response(
+      JSON.stringify({
+        type: RESPONSE_DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+        data: { flags: FLAG_EPHEMERAL_V2 },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }
+
   const bgUpdateTask = (async () => {
     try {
-      if (customId === 'map_refresh') {
-        const { buffer, summaryLine } = await createMergedImageBuffer();
-        const filename = 'jplace-map.png';
-        await sendDeferredWebhookResult(interaction, {
-          file: { name: filename, buffer, description: 'jplace 戦況マップ' },
-          components: buildMapComponents(filename, `最新タイルに更新しました（${summaryLine}）`),
-        });
-        return;
-      }
-
       if (customId === 'sector_select') {
         const selected = interaction.data?.values?.[0] || null;
         const normArea = selected && /^[ABC][1234]$/.test(selected) ? selected : null;
